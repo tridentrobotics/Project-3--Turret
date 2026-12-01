@@ -17,9 +17,6 @@ import frc.robot.Constants.TurretConstants;
 public class TurretSubsystem extends SubsystemBase {
   private final WPI_TalonSRX m_motor = new WPI_TalonSRX(TurretConstants.kMotorCanId);
 
-  /** Running total of requested duty for sub-minimum outputs; a pulse fires each time it hits 1. */
-  private double m_pulseAccumulator = 0.0;
-
   public TurretSubsystem() {
     m_motor.configFactoryDefault();
     m_motor.setInverted(TurretConstants.kMotorInverted);
@@ -53,21 +50,10 @@ public class TurretSubsystem extends SubsystemBase {
     if ((output > 0.0 && isForwardLimitHit()) || (output < 0.0 && isReverseLimitHit())) {
       output = 0.0;
     }
-    double magnitude = Math.abs(output);
-    double minMove = TurretConstants.kMinMoveOutput;
-    if (magnitude > 0.0 && magnitude < minMove) {
-      // Below the stiction threshold a steady output does nothing, so pulse at the minimum
-      // moving output instead. Each pulse lasts one loop; an accumulator fires it often enough
-      // that the average speed scales with magnitude / minMove, regardless of loop timing.
-      m_pulseAccumulator += magnitude / minMove;
-      if (m_pulseAccumulator >= 1.0) {
-        m_pulseAccumulator -= 1.0;
-        output = Math.copySign(minMove, output);
-      } else {
-        output = 0.0;
-      }
-    } else {
-      m_pulseAccumulator = 0.0;
+    // Below the stiction threshold a steady output does nothing, so raise any nonzero request
+    // to the lowest output that still turns the turret (steady, no pulsing).
+    if (output != 0.0 && Math.abs(output) < TurretConstants.kMinMoveOutput) {
+      output = Math.copySign(TurretConstants.kMinMoveOutput, output);
     }
     m_motor.set(ControlMode.PercentOutput, output);
   }

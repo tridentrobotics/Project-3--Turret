@@ -25,8 +25,8 @@ public final class Constants {
     public static final boolean kMotorInverted = false;
 
     /**
-     * Smallest steady output that actually turns the turret. Requests below this are pulsed at
-     * this level with a proportional duty cycle. Raise it if the turret doesn't move.
+     * Smallest steady output that actually turns the turret. Any smaller nonzero request is raised
+     * to this. Lower it until the turret stops turning, then go back up one step.
      */
     public static final double kMinMoveOutput = 0.08;
 
@@ -60,28 +60,43 @@ public final class Constants {
   }
 
   public static class TrackingConstants {
-    /** Motor output (-1..1) per degree of yaw error. Tune this first. */
-    public static final double kP = 0.012;
+    /**
+     * Extra output per degree of yaw error, added on top of TurretConstants.kMinMoveOutput. Raise
+     * it to close in on the tag faster; lower it if the turret overshoots. Tune this first.
+     */
+    public static final double kP = 0.002;
 
-    /** Optional derivative gain to reduce overshoot. Leave 0 until kP is tuned. */
+    /**
+     * Integral gain: builds up output while the turret stays off-center. Leave 0 unless the turret
+     * stops just short of center and never gets there.
+     */
+    public static final double kI = 0.0;
+
+    /** Derivative gain: brakes as the turret closes in, reducing overshoot. Leave 0 until kP is tuned. */
     public static final double kD = 0.0;
 
     /** Yaw error (degrees) inside which the turret holds still. */
-    public static final double kToleranceDegrees = 2.0;
+    public static final double kToleranceDegrees = 3.0;
 
     /**
      * Once centered, the turret stays still until yaw error exceeds this (degrees). Must be larger
      * than {@link #kToleranceDegrees}; the gap prevents hunting around the center.
      */
-    public static final double kReengageDegrees = 3.5;
+    public static final double kReengageDegrees = 5.0;
 
-    /** Output clamp so the turret doesn't whip around. */
-    public static final double kMaxOutput = 0.04;
+    /**
+     * Top tracking speed, so the turret doesn't whip around. Must be above
+     * TurretConstants.kMinMoveOutput or the PID has no room to change the speed.
+     */
+    public static final double kMaxOutput = 0.14;
 
     /** Output (0..1) used to rotate left while searching for a tag. */
     public static final double kSearchOutput = 0.02;
 
-    /** Minimum output to overcome friction/stiction while outside tolerance. */
-    public static final double kMinOutput = 0.01;
+    /**
+     * Output (0..1) used to spin the turret around to the other side when the tag goes past a
+     * limit switch. Faster than the search; lower it if the camera misses the tag while spinning.
+     */
+    public static final double kWrapOutput = 0.08;
   }
 }
