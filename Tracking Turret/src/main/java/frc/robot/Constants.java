@@ -57,7 +57,7 @@ public final class Constants {
      * having pressed the switch. Watch Turret/StatorCurrent: set this between the normal turning
      * value and the stalled value. Raise it if the turret reverses for no reason mid-sweep.
      */
-    public static final double kStallCurrentAmps = 4.5;
+    public static final double kStallCurrentAmps = 3.5;
 
     /** How long (seconds) the current must stay above kStallCurrentAmps to count as a stall. */
     public static final double kStallTimeSeconds = 0.5;
@@ -93,7 +93,7 @@ public final class Constants {
      * Extra output per degree of yaw error, added on top of TurretConstants.kMinMoveOutput. Raise
      * it to close in on the tag faster; lower it if the turret overshoots. Tune this first.
      */
-    public static final double kP = 0.002;
+    public static final double kP = 0.0005;
 
     /**
      * Integral gain: builds up output while the turret stays off-center. Leave 0 unless the turret
@@ -117,18 +117,26 @@ public final class Constants {
      * Top tracking speed, so the turret doesn't whip around. Must be above
      * TurretConstants.kMinMoveOutput or the PID has no room to change the speed.
      */
-    public static final double kMaxOutput = 0.14;
+    public static final double kMaxOutput = 0.09;
 
     /**
-     * Output (0..1) used while searching for a tag. A bit above TurretConstants.kMinMoveOutput so
-     * it has the force to press the limit switches at the ends of travel.
+     * Seconds to hold still after stopping on the tag before moving again. The camera image lags
+     * behind the turret, so this lets it catch up. Raise it if the turret still swings back and
+     * forth; lower it if it's slow to follow a moving tag.
      */
-    public static final double kSearchOutput = 0.10;
+    public static final double kSettleSeconds = 0.3;
+
+    /**
+     * Output (0..1) used while searching for a tag. Kept at TurretConstants.kMinMoveOutput so the
+     * camera can spot the tag as it sweeps past; if it stalls short of a limit switch, the stall
+     * detection (TurretConstants.kStallCurrentAmps) turns it around.
+     */
+    public static final double kSearchOutput = 0.08;
 
     /**
      * Output (0..1) used to spin the turret around to the other side when the tag goes past a
      * limit switch. Lower it if the camera misses the tag while spinning.
      */
-    public static final double kWrapOutput = 0.12;
+    public static final double kWrapOutput = 0.10;
   }
 }

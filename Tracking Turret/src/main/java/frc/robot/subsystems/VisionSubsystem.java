@@ -20,6 +20,12 @@ public class VisionSubsystem extends SubsystemBase {
   private double m_yawDegrees = 0.0;
   private double m_lastSeenSeconds = Double.NEGATIVE_INFINITY;
 
+  /** Time (robot clock) the camera captured the latest frame with the tag, or NaN if none. */
+  private double m_captureSeconds = Double.NaN;
+
+  /** How fast the tag's yaw is changing in the image (degrees/second), smoothed. */
+  private double m_yawRateDegPerSec = 0.0;
+
   /** -1 = tag was last off to the left, +1 = to the right. Defaults to left. */
   private double m_searchDirection = -1.0;
 

@@ -6,6 +6,7 @@ package frc.robot.commands;
 
 import edu.wpi.first.math.MathUtil;
 import edu.wpi.first.math.controller.PIDController;
+import edu.wpi.first.wpilibj.Timer;
 import edu.wpi.first.wpilibj.smartdashboard.SmartDashboard;
 import edu.wpi.first.wpilibj2.command.Command;
 import frc.robot.Constants.TrackingConstants;
@@ -26,6 +27,9 @@ public class TrackTagCommand extends Command {
 
   /** True while centered and holding still, until the error exceeds the re-engage band. */
   private boolean m_holding = false;
+
+  /** Time the turret last stopped on the tag, for the settle wait. */
+  private double m_holdStartSeconds = 0.0;
 
   /** Yaw error from the last loop the turret was driving toward the tag, or NaN if none. */
   private double m_lastError = Double.NaN;
@@ -123,6 +127,16 @@ public class TrackTagCommand extends Command {
     }
 
     double error = yaw.getAsDouble();
+    SmartDashboard.putNumber("Tracking/Yaw Error", error);
+    double now = Timer.getFPGATimestamp();
+    if (m_holding && now - m_holdStartSeconds < TrackingConstants.kSettleSeconds) {
+      // Just stopped. The camera image lags behind the turret, so the error it shows right now is
+      // from before the turret stopped. Wait for it to catch up before deciding to move again,
+      // otherwise the turret chases that stale error and swings back and forth.
+      m_turret.stop();
+      SmartDashboard.putNumber("Tracking/Output", 0.0);
+      return;
+    }
     // Hysteresis: once centered, hold still until the error grows past the wider re-engage
     // band, so camera latency and noise near the center can't trigger back-and-forth hunting.
     double threshold =
@@ -131,7 +145,11 @@ public class TrackTagCommand extends Command {
     // of reversing, otherwise the minimum speed plus camera lag makes it swing back and forth.
     boolean crossedCenter = !Double.isNaN(m_lastError) && Math.signum(error) != Math.signum(m_lastError);
     if (Math.abs(error) < threshold || (!m_holding && crossedCenter)) {
+      if (!m_holding) {
+        m_holdStartSeconds = now;
+      }
       m_holding = true;
+      SmartDashboard.putNumber("Tracking/Output", 0.0);
       m_lastError = Double.NaN;
       m_pid.reset();
       m_turret.stop();
@@ -147,7 +165,6 @@ public class TrackTagCommand extends Command {
     // top as the tag gets farther from center. Near center it creeps; far away it speeds up.
     double output = Math.copySign(TurretConstants.kMinMoveOutput, error) + pidOutput;
     output = MathUtil.clamp(output, -TrackingConstants.kMaxOutput, TrackingConstants.kMaxOutput);
-    SmartDashboard.putNumber("Tracking/Yaw Error", error);
     SmartDashboard.putNumber("Tracking/Output", output);
     m_turret.set(output);
   }
