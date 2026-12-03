@@ -59,8 +59,19 @@ public final class Constants {
      */
     public static final double kStallCurrentAmps = 3.5;
 
-    /** How long (seconds) the current must stay above kStallCurrentAmps to count as a stall. */
-    public static final double kStallTimeSeconds = 0.5;
+    /**
+     * How long (seconds) the current must stay above kStallCurrentAmps to count as a stall. Long
+     * enough that the current spike when the motor starts moving can't trigger it.
+     */
+    public static final double kStallTimeSeconds = 1.0;
+
+    /**
+     * Set false to turn off stall detection and rely only on the limit switches. A false stall
+     * while searching makes the turret turn around and spin away from the tag; the Driver Station
+     * shows "Turret stalled" when one is detected. Turn this off if that message appears while
+     * the turret isn't actually stuck.
+     */
+    public static final boolean kStallDetectionEnabled = true;
   }
 
   public static class TalonConstants {
@@ -81,8 +92,12 @@ public final class Constants {
     /** AprilTag ID to follow. Set to -1 to follow whichever tag PhotonVision picks as best. */
     public static final int kTargetTagId = -1;
 
-    /** Yaw (degrees) beyond which the tag counts as being on the left/right of the frame. */
-    public static final double kDirectionMinYawDegrees = 5.0;
+    /**
+     * Yaw (degrees) beyond which the tag counts as being on the left/right of the frame, which
+     * sets the direction to search if it's lost. Kept small so a tag that leaves the frame quickly
+     * (before getting far off-center) is still followed the right way.
+     */
+    public static final double kDirectionMinYawDegrees = 0.5;
 
     /** Seconds without a fresh detection before we consider the tag lost. */
     public static final double kTargetTimeoutSeconds = 0.25;

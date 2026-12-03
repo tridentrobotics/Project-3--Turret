@@ -49,8 +49,9 @@ public class VisionSubsystem extends SubsystemBase {
         m_yawDegrees = yaw;
         m_captureSeconds = capture;
         m_lastSeenSeconds = Timer.getFPGATimestamp();
-        // Only remember a side when the tag was clearly off-center, so a tag that vanishes while
-        // centered keeps the earlier direction instead of a noisy sign.
+        // Remember which side of the frame the tag was last on (+ = right, - = left), so if it
+        // leaves the frame the turret follows it that way. Only an almost exactly centered tag is
+        // too close to call, and keeps the previous side.
         if (Math.abs(m_yawDegrees) >= VisionConstants.kDirectionMinYawDegrees) {
           m_searchDirection = Math.signum(m_yawDegrees);
         }
@@ -61,6 +62,7 @@ public class VisionSubsystem extends SubsystemBase {
     SmartDashboard.putNumber("Vision/YawDegrees", m_yawDegrees);
     SmartDashboard.putNumber("Vision/PredictedYawDegrees", getPredictedYawDegrees().orElse(0.0));
     SmartDashboard.putNumber("Vision/YawRate", m_yawRateDegPerSec);
+    SmartDashboard.putNumber("Vision/SearchDirection", m_searchDirection);
   }
 
   /**

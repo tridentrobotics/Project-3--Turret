@@ -174,7 +174,7 @@ public class TurretSubsystem extends SubsystemBase {
 
   /** Treats a sustained high current while driving as being stalled at the end of travel. */
   private void updateStall() {
-    if (!m_stallDetectionEnabled) {
+    if (!m_stallDetectionEnabled || !TurretConstants.kStallDetectionEnabled) {
       return;
     }
     double current = m_motor.getStatorCurrent();
