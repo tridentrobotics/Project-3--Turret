@@ -9,6 +9,12 @@ import com.ctre.phoenix.motorcontrol.LimitSwitchNormal;
 import com.ctre.phoenix.motorcontrol.LimitSwitchSource;
 import com.ctre.phoenix.motorcontrol.NeutralMode;
 import com.ctre.phoenix.motorcontrol.can.WPI_TalonSRX;
+import com.ctre.phoenix6.BaseStatusSignal;
+import com.ctre.phoenix6.hardware.TalonFX;
+import com.ctre.phoenix6.signals.ForwardLimitValue;
+import com.ctre.phoenix6.signals.ReverseLimitValue;
+import edu.wpi.first.wpilibj.DriverStation;
+import edu.wpi.first.wpilibj.Timer;
 import edu.wpi.first.wpilibj.smartdashboard.SmartDashboard;
 import edu.wpi.first.wpilibj2.command.SubsystemBase;
 import frc.robot.Constants.TurretConstants;
@@ -16,6 +22,34 @@ import frc.robot.Constants.TurretConstants;
 /** Open-loop turret: a motor on a Talon SRX rotating the camera about a vertical axis. */
 public class TurretSubsystem extends SubsystemBase {
   private final WPI_TalonSRX m_motor = new WPI_TalonSRX(TurretConstants.kMotorCanId);
+
+  /**
+   * Separate Falcon 500 that the limit switches are wired into. Only its limit pins are read; this
+   * code never drives or configures its motor.
+   */
+  private final TalonFX m_limitFalcon = new TalonFX(TurretConstants.kLimitSwitchCanId);
+
+  /** Last output requested by the code, before the limit switch check (for the dashboard). */
+  private double m_requestedOutput = 0.0;
+
+  /** True while both switches read pressed, so the warning prints once instead of every loop. */
+  private boolean m_reportedLimitFault = false;
+
+  /** Direction of the last nonzero output actually sent: +1 = right, -1 = left, 0 = none yet. */
+  private double m_lastDirection = 0.0;
+
+  /**
+   * Direction blocked by a pressed limit switch: the way the turret was moving when the switch
+   * closed. Using the travel direction (not which Talon port the switch is on) means a press always
+   * sends the turret back the way it came, even if the switches are plugged into swapped ports.
+   */
+  private double m_switchBlockedDirection = 0.0;
+
+  /** Direction blocked by a stall at the end of travel; cleared once the turret drives the other way. */
+  private double m_stallBlockedDirection = 0.0;
+
+  /** Time the current first went above the stall threshold, or NaN when it isn't above it. */
+  private double m_stallStartSeconds = Double.NaN;
 
   public TurretSubsystem() {
     m_motor.configFactoryDefault();
@@ -26,28 +60,59 @@ public class TurretSubsystem extends SubsystemBase {
     m_motor.configSupplyCurrentLimit(
         new com.ctre.phoenix.motorcontrol.SupplyCurrentLimitConfiguration(
             true, TurretConstants.kCurrentLimitAmps, TurretConstants.kCurrentLimitAmps, 0.0));
-    // Limit switches plug into the Talon's data port; the Talon also cuts output in the direction
-    // of a pressed switch on its own.
+    // Nothing is plugged into this Talon's limit switch port; the switches are on the Falcon.
     m_motor.configForwardLimitSwitchSource(
-        LimitSwitchSource.FeedbackConnector, LimitSwitchNormal.NormallyOpen);
+        LimitSwitchSource.Deactivated, LimitSwitchNormal.NormallyOpen);
     m_motor.configReverseLimitSwitchSource(
-        LimitSwitchSource.FeedbackConnector, LimitSwitchNormal.NormallyOpen);
+        LimitSwitchSource.Deactivated, LimitSwitchNormal.NormallyOpen);
+
+    // Read the switch pins often; the default rate is too slow to stop the turret in time.
+    BaseStatusSignal.setUpdateFrequencyForAll(
+        100.0, m_limitFalcon.getForwardLimit(), m_limitFalcon.getReverseLimit());
+
+    if (m_motor.getFirmwareVersion() < 0) {
+      DriverStation.reportError(
+          "Turret Talon SRX not found on CAN ID "
+              + TurretConstants.kMotorCanId
+              + ". Check CAN wiring and the ID in Phoenix Tuner.",
+          false);
+    }
   }
 
-  /** True when the limit switch at the positive (right) end of travel is pressed. */
+  /** True when the switch on the Falcon's forward limit pin is pressed. */
   public boolean isForwardLimitHit() {
-    return m_motor.isFwdLimitSwitchClosed() == 1;
+    return TurretConstants.kLimitSwitchesEnabled
+        && isPressed(m_limitFalcon.getForwardLimit().getValue() == ForwardLimitValue.ClosedToGround);
   }
 
-  /** True when the limit switch at the negative (left) end of travel is pressed. */
+  /** True when the switch on the Falcon's reverse limit pin is pressed. */
   public boolean isReverseLimitHit() {
-    return m_motor.isRevLimitSwitchClosed() == 1;
+    return TurretConstants.kLimitSwitchesEnabled
+        && isPressed(m_limitFalcon.getReverseLimit().getValue() == ReverseLimitValue.ClosedToGround);
+  }
+
+  /** A normally open switch closes the pin to ground when pressed; normally closed opens it. */
+  private static boolean isPressed(boolean pinClosedToGround) {
+    return TurretConstants.kLimitSwitchesNormallyClosed ? !pinClosedToGround : pinClosedToGround;
+  }
+
+  /**
+   * Direction the turret can't go because it's at an end of travel (+1 = right, -1 = left), or 0
+   * when it isn't at an end. Set by a pressed limit switch or by a stall against the end.
+   */
+  public double getBlockedDirection() {
+    updateSwitchBlock();
+    return m_switchBlockedDirection != 0.0 ? m_switchBlockedDirection : m_stallBlockedDirection;
   }
 
   /** Positive output rotates the turret in the direction of increasing camera yaw (to the right). */
   public void set(double output) {
-    // Never drive further into a pressed limit switch (protects the camera cable).
-    if ((output > 0.0 && isForwardLimitHit()) || (output < 0.0 && isReverseLimitHit())) {
+    m_requestedOutput = output;
+    // Never drive further into an end of travel (protects the camera cable). Both switches
+    // pressed at once is a wiring fault, so don't move at all then.
+    double blocked = getBlockedDirection();
+    boolean limitFault = isForwardLimitHit() && isReverseLimitHit();
+    if (limitFault || (blocked != 0.0 && Math.signum(output) == blocked)) {
       output = 0.0;
     }
     // Below the stiction threshold a steady output does nothing, so raise any nonzero request
@@ -55,17 +120,93 @@ public class TurretSubsystem extends SubsystemBase {
     if (output != 0.0 && Math.abs(output) < TurretConstants.kMinMoveOutput) {
       output = Math.copySign(TurretConstants.kMinMoveOutput, output);
     }
+    if (output != 0.0) {
+      double direction = Math.signum(output);
+      if (direction != m_lastDirection) {
+        // Changed direction: the turret has backed away from any stall, so forget it.
+        m_stallBlockedDirection = 0.0;
+        m_stallStartSeconds = Double.NaN;
+      }
+      m_lastDirection = direction;
+    }
     m_motor.set(ControlMode.PercentOutput, output);
   }
 
   public void stop() {
+    m_requestedOutput = 0.0;
+    m_stallStartSeconds = Double.NaN;
     m_motor.stopMotor();
+  }
+
+  /** Latches the blocked direction when a switch closes, and clears it once both are released. */
+  private void updateSwitchBlock() {
+    boolean forward = isForwardLimitHit();
+    boolean reverse = isReverseLimitHit();
+    if (!forward && !reverse) {
+      m_switchBlockedDirection = 0.0;
+    } else if (m_switchBlockedDirection == 0.0) {
+      if (m_lastDirection != 0.0) {
+        // Block whichever way the turret was going when the switch closed.
+        m_switchBlockedDirection = m_lastDirection;
+      } else {
+        // Hasn't moved yet (e.g. started up sitting on a switch): fall back to the port.
+        m_switchBlockedDirection = forward ? 1.0 : -1.0;
+      }
+    }
+  }
+
+  /** Treats a sustained high current while driving as being stalled at the end of travel. */
+  private void updateStall() {
+    double current = m_motor.getStatorCurrent();
+    boolean driving = Math.abs(m_motor.getMotorOutputPercent()) > 0.0;
+    if (!driving || current < TurretConstants.kStallCurrentAmps) {
+      m_stallStartSeconds = Double.NaN;
+      return;
+    }
+    double now = Timer.getFPGATimestamp();
+    if (Double.isNaN(m_stallStartSeconds)) {
+      m_stallStartSeconds = now;
+    } else if (now - m_stallStartSeconds >= TurretConstants.kStallTimeSeconds
+        && m_stallBlockedDirection == 0.0
+        && m_lastDirection != 0.0) {
+      m_stallBlockedDirection = m_lastDirection;
+      m_motor.stopMotor();
+      DriverStation.reportWarning(
+          "Turret stalled (current "
+              + String.format("%.1f", current)
+              + " A) before reaching a limit switch; treating it as the end of travel.",
+          false);
+    }
   }
 
   @Override
   public void periodic() {
+    updateSwitchBlock();
+    updateStall();
+    boolean forward = isForwardLimitHit();
+    boolean reverse = isReverseLimitHit();
+    // The turret can't be at both ends at once, so both pressed means a wiring or setting problem.
+    // In that state every direction is blocked and the turret won't move at all.
+    boolean limitFault = forward && reverse;
+    if (limitFault && !m_reportedLimitFault) {
+      DriverStation.reportWarning(
+          "Turret: BOTH limit switches read pressed, so the turret is blocked in both directions. "
+              + "If neither switch is actually pressed, flip "
+              + "TurretConstants.kLimitSwitchesNormallyClosed in Constants.java.",
+          false);
+    }
+    m_reportedLimitFault = limitFault;
+
+    SmartDashboard.putNumber("Turret/Requested", m_requestedOutput);
     SmartDashboard.putNumber("Turret/Output", m_motor.get());
-    SmartDashboard.putBoolean("Turret/ForwardLimit", isForwardLimitHit());
-    SmartDashboard.putBoolean("Turret/ReverseLimit", isReverseLimitHit());
+    SmartDashboard.putNumber("Turret/TalonOutput", m_motor.getMotorOutputPercent());
+    SmartDashboard.putBoolean("Turret/ForwardLimit", forward);
+    SmartDashboard.putBoolean("Turret/ReverseLimit", reverse);
+    SmartDashboard.putBoolean("Turret/LimitFault", limitFault);
+    // False means the switches can't be read: check the Falcon's CAN wiring, ID, and that it runs
+    // Phoenix 6 firmware (update it in Phoenix Tuner X).
+    SmartDashboard.putBoolean("Turret/LimitFalconConnected", m_limitFalcon.isConnected());
+    SmartDashboard.putNumber("Turret/StatorCurrent", m_motor.getStatorCurrent());
+    SmartDashboard.putNumber("Turret/BlockedDirection", getBlockedDirection());
   }
 }

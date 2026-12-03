@@ -70,8 +70,8 @@ public class TrackTagCommand extends Command {
   @Override
   public void execute() {
     OptionalDouble yaw = m_vision.getYawDegrees();
-    boolean forwardHit = m_turret.isForwardLimitHit();
-    boolean reverseHit = m_turret.isReverseLimitHit();
+    // Which way the turret can't go because it's at an end of travel (limit switch or stall).
+    double blocked = m_turret.getBlockedDirection();
     if (yaw.isPresent()) {
       m_sweptWithoutTag = false;
     }
@@ -80,8 +80,7 @@ public class TrackTagCommand extends Command {
       if (yaw.isEmpty()) {
         m_tagLostDuringWrap = true;
       }
-      boolean reachedFarSwitch =
-          (m_wrapDirection > 0.0 && forwardHit) || (m_wrapDirection < 0.0 && reverseHit);
+      boolean reachedFarSwitch = blocked == m_wrapDirection;
       if (reachedFarSwitch) {
         // Swept the whole range without finding the tag: fall back to a slow search.
         m_wrapping = false;
@@ -94,8 +93,9 @@ public class TrackTagCommand extends Command {
         m_turret.set(m_wrapDirection * TrackingConstants.kWrapOutput);
         return;
       }
-    } else if (forwardHit || reverseHit) {
-      double away = forwardHit ? -1.0 : 1.0;
+    } else if (blocked != 0.0 && wantedDirection(yaw) == blocked) {
+      // At an end of travel and still trying to go further that way.
+      double away = -blocked;
       if (m_sweptWithoutTag) {
         // No tag anywhere: just turn the slow search around.
         m_vision.setSearchDirection(away);
@@ -150,6 +150,18 @@ public class TrackTagCommand extends Command {
     SmartDashboard.putNumber("Tracking/Yaw Error", error);
     SmartDashboard.putNumber("Tracking/Output", output);
     m_turret.set(output);
+  }
+
+  /**
+   * Direction the turret would drive this loop: toward the tag if it's off-center, the search
+   * direction if there's no tag, or 0 if the tag is centered (holding still).
+   */
+  private double wantedDirection(OptionalDouble yaw) {
+    if (yaw.isEmpty()) {
+      return m_vision.getSearchDirection();
+    }
+    double error = yaw.getAsDouble();
+    return Math.abs(error) < TrackingConstants.kToleranceDegrees ? 0.0 : Math.signum(error);
   }
 
   @Override

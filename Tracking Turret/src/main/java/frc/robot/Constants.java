@@ -32,6 +32,35 @@ public final class Constants {
 
     /** Bag motors stall hard; keep the current limit low. */
     public static final int kCurrentLimitAmps = 20;
+
+    /**
+     * CAN ID of the separate Falcon 500 that the limit switches are wired into. The turret motor
+     * itself is the Bag motor on the Talon SRX above; the Falcon is only used to read the switches.
+     */
+    public static final int kLimitSwitchCanId = 11;
+
+    /**
+     * Set false to ignore the limit switches entirely (code and Talon). Only for testing: with
+     * them off, nothing stops the turret from winding up the camera cable.
+     */
+    public static final boolean kLimitSwitchesEnabled = true;
+
+    /**
+     * Set true if the switches are wired normally closed (C + NC terminals). If both
+     * Turret/ForwardLimit and Turret/ReverseLimit read true when neither switch is pressed, the
+     * wiring is the opposite of this setting: flip it.
+     */
+    public static final boolean kLimitSwitchesNormallyClosed = false;
+
+    /**
+     * Motor current (amps) that means the turret is stalled against the end of travel without
+     * having pressed the switch. Watch Turret/StatorCurrent: set this between the normal turning
+     * value and the stalled value. Raise it if the turret reverses for no reason mid-sweep.
+     */
+    public static final double kStallCurrentAmps = 4.5;
+
+    /** How long (seconds) the current must stay above kStallCurrentAmps to count as a stall. */
+    public static final double kStallTimeSeconds = 0.5;
   }
 
   public static class TalonConstants {
@@ -90,13 +119,16 @@ public final class Constants {
      */
     public static final double kMaxOutput = 0.14;
 
-    /** Output (0..1) used to rotate left while searching for a tag. */
-    public static final double kSearchOutput = 0.02;
+    /**
+     * Output (0..1) used while searching for a tag. A bit above TurretConstants.kMinMoveOutput so
+     * it has the force to press the limit switches at the ends of travel.
+     */
+    public static final double kSearchOutput = 0.10;
 
     /**
      * Output (0..1) used to spin the turret around to the other side when the tag goes past a
-     * limit switch. Faster than the search; lower it if the camera misses the tag while spinning.
+     * limit switch. Lower it if the camera misses the tag while spinning.
      */
-    public static final double kWrapOutput = 0.08;
+    public static final double kWrapOutput = 0.12;
   }
 }
