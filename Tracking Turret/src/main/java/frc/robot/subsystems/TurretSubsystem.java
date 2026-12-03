@@ -51,6 +51,9 @@ public class TurretSubsystem extends SubsystemBase {
   /** Time the current first went above the stall threshold, or NaN when it isn't above it. */
   private double m_stallStartSeconds = Double.NaN;
 
+  /** Whether a current spike counts as a stall at the end of travel (see setStallDetectionEnabled). */
+  private boolean m_stallDetectionEnabled = true;
+
   public TurretSubsystem() {
     m_motor.configFactoryDefault();
     m_motor.setInverted(TurretConstants.kMotorInverted);
@@ -155,8 +158,25 @@ public class TurretSubsystem extends SubsystemBase {
     }
   }
 
+  /**
+   * Turns stall detection on or off. It's meant for searching and wrapping, where the turret
+   * sweeps toward an end of travel. While following a visible tag it's turned off, because a false
+   * stall there (e.g. a current spike when starting from rest) would spin the turret away from the
+   * tag. Turning it off also forgets any stall already detected.
+   */
+  public void setStallDetectionEnabled(boolean enabled) {
+    if (!enabled) {
+      m_stallBlockedDirection = 0.0;
+      m_stallStartSeconds = Double.NaN;
+    }
+    m_stallDetectionEnabled = enabled;
+  }
+
   /** Treats a sustained high current while driving as being stalled at the end of travel. */
   private void updateStall() {
+    if (!m_stallDetectionEnabled) {
+      return;
+    }
     double current = m_motor.getStatorCurrent();
     boolean driving = Math.abs(m_motor.getMotorOutputPercent()) > 0.0;
     if (!driving || current < TurretConstants.kStallCurrentAmps) {

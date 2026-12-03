@@ -74,6 +74,9 @@ public class TrackTagCommand extends Command {
   @Override
   public void execute() {
     OptionalDouble yaw = m_vision.getYawDegrees();
+    // Stall detection only while sweeping toward an end (searching or wrapping), never while
+    // following a visible tag, where a false stall would spin the turret away from it.
+    m_turret.setStallDetectionEnabled(m_wrapping || yaw.isEmpty());
     // Which way the turret can't go because it's at an end of travel (limit switch or stall).
     double blocked = m_turret.getBlockedDirection();
     if (yaw.isPresent()) {
@@ -94,6 +97,7 @@ public class TrackTagCommand extends Command {
         // Found the tag on the other side: resume normal tracking below.
         m_wrapping = false;
       } else {
+        showState("Wrapping", 0.0);
         m_turret.set(m_wrapDirection * TrackingConstants.kWrapOutput);
         return;
       }
@@ -112,6 +116,7 @@ public class TrackTagCommand extends Command {
         m_pid.reset();
         m_holding = false;
         m_lastError = Double.NaN;
+        showState("Wrapping", 0.0);
         m_turret.set(m_wrapDirection * TrackingConstants.kWrapOutput);
         return;
       }
@@ -122,40 +127,41 @@ public class TrackTagCommand extends Command {
       m_pid.reset();
       m_holding = false;
       m_lastError = Double.NaN;
+      showState("Searching", 0.0);
       m_turret.set(m_vision.getSearchDirection() * TrackingConstants.kSearchOutput);
       return;
     }
 
-    double error = yaw.getAsDouble();
-    SmartDashboard.putNumber("Tracking/Yaw Error", error);
-    double now = Timer.getFPGATimestamp();
-    if (m_holding && now - m_holdStartSeconds < TrackingConstants.kSettleSeconds) {
-      // Just stopped. The camera image lags behind the turret, so the error it shows right now is
-      // from before the turret stopped. Wait for it to catch up before deciding to move again,
-      // otherwise the turret chases that stale error and swings back and forth.
-      m_turret.stop();
-      SmartDashboard.putNumber("Tracking/Output", 0.0);
-      return;
-    }
-    // Hysteresis: once centered, hold still until the error grows past the wider re-engage
-    // band, so camera latency and noise near the center can't trigger back-and-forth hunting.
-    double threshold =
-        m_holding ? TrackingConstants.kReengageDegrees : TrackingConstants.kToleranceDegrees;
-    // If the tag switched sides since last loop, the turret just passed center. Stop there instead
-    // of reversing, otherwise the minimum speed plus camera lag makes it swing back and forth.
-    boolean crossedCenter = !Double.isNaN(m_lastError) && Math.signum(error) != Math.signum(m_lastError);
-    if (Math.abs(error) < threshold || (!m_holding && crossedCenter)) {
-      if (!m_holding) {
-        m_holdStartSeconds = now;
+    if (m_holding) {
+      // Stopped on the tag. Only trust the camera once a frame has arrived that was taken after
+      // the turret stopped; earlier frames still show where the turret was while moving.
+      boolean settled =
+          m_vision.getLastSeenSeconds() - m_holdStartSeconds >= TrackingConstants.kSettleSeconds;
+      if (!settled || Math.abs(yaw.getAsDouble()) < TrackingConstants.kReengageDegrees) {
+        showState(settled ? "Centered" : "Settling", yaw.getAsDouble());
+        m_turret.stop();
+        return;
       }
+      // The tag has really moved off center: start following it again.
+      m_holding = false;
+      m_lastError = Double.NaN;
+    }
+
+    // While moving, use where the tag is predicted to be right now rather than the camera's
+    // slightly old view, so the turret stops on center instead of overshooting past it.
+    double error = m_vision.getPredictedYawDegrees().orElse(yaw.getAsDouble());
+    // If the tag switched sides since last loop, the turret just passed center: stop there too.
+    boolean crossedCenter =
+        !Double.isNaN(m_lastError) && Math.signum(error) != Math.signum(m_lastError);
+    if (Math.abs(error) < TrackingConstants.kToleranceDegrees || crossedCenter) {
       m_holding = true;
-      SmartDashboard.putNumber("Tracking/Output", 0.0);
+      m_holdStartSeconds = Timer.getFPGATimestamp();
       m_lastError = Double.NaN;
       m_pid.reset();
+      showState("Settling", error);
       m_turret.stop();
       return;
     }
-    m_holding = false;
     m_lastError = error;
 
     // Measurement is the tag's yaw, setpoint is 0. Negate so a tag to the right (positive yaw)
@@ -165,8 +171,18 @@ public class TrackTagCommand extends Command {
     // top as the tag gets farther from center. Near center it creeps; far away it speeds up.
     double output = Math.copySign(TurretConstants.kMinMoveOutput, error) + pidOutput;
     output = MathUtil.clamp(output, -TrackingConstants.kMaxOutput, TrackingConstants.kMaxOutput);
+    showState("Tracking", error);
     SmartDashboard.putNumber("Tracking/Output", output);
     m_turret.set(output);
+  }
+
+  /** Shows what the turret is doing on the dashboard, to help with tuning. */
+  private void showState(String state, double error) {
+    SmartDashboard.putString("Tracking/State", state);
+    SmartDashboard.putNumber("Tracking/Yaw Error", error);
+    if (!state.equals("Tracking")) {
+      SmartDashboard.putNumber("Tracking/Output", 0.0);
+    }
   }
 
   /**

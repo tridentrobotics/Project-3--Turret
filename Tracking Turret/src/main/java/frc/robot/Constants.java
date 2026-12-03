@@ -86,6 +86,9 @@ public final class Constants {
 
     /** Seconds without a fresh detection before we consider the tag lost. */
     public static final double kTargetTimeoutSeconds = 0.25;
+
+    /** Most camera lag (seconds) the tracking will predict ahead to make up for. */
+    public static final double kMaxPredictSeconds = 0.3;
   }
 
   public static class TrackingConstants {
@@ -120,11 +123,12 @@ public final class Constants {
     public static final double kMaxOutput = 0.09;
 
     /**
-     * Seconds to hold still after stopping on the tag before moving again. The camera image lags
-     * behind the turret, so this lets it catch up. Raise it if the turret still swings back and
-     * forth; lower it if it's slow to follow a moving tag.
+     * After stopping on the tag, the turret ignores camera frames that arrive sooner than this
+     * (seconds), since they were taken while it was still moving. Should be a bit more than the
+     * camera lag. Raise it if the turret still swings back and forth; lower it if it's slow to
+     * follow a moving tag.
      */
-    public static final double kSettleSeconds = 0.3;
+    public static final double kSettleSeconds = 0.25;
 
     /**
      * Output (0..1) used while searching for a tag. Kept at TurretConstants.kMinMoveOutput so the

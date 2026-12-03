@@ -4,6 +4,7 @@
 
 package frc.robot.subsystems;
 
+import edu.wpi.first.math.MathUtil;
 import edu.wpi.first.wpilibj.Timer;
 import edu.wpi.first.wpilibj.smartdashboard.SmartDashboard;
 import edu.wpi.first.wpilibj2.command.SubsystemBase;
@@ -34,7 +35,19 @@ public class VisionSubsystem extends SubsystemBase {
     for (PhotonPipelineResult result : m_camera.getAllUnreadResults()) {
       PhotonTrackedTarget target = selectTarget(result);
       if (target != null) {
-        m_yawDegrees = target.getYaw();
+        double yaw = target.getYaw();
+        double capture = result.getTimestampSeconds();
+        double dt = capture - m_captureSeconds;
+        // Measure how fast the yaw is changing between back-to-back frames. Skip it after a gap
+        // or a big jump (e.g. PhotonVision switched to a different tag).
+        if (dt > 0.0 && dt < 0.2 && Math.abs(yaw - m_yawDegrees) < 10.0) {
+          double rate = (yaw - m_yawDegrees) / dt;
+          m_yawRateDegPerSec = 0.5 * m_yawRateDegPerSec + 0.5 * rate;
+        } else {
+          m_yawRateDegPerSec = 0.0;
+        }
+        m_yawDegrees = yaw;
+        m_captureSeconds = capture;
         m_lastSeenSeconds = Timer.getFPGATimestamp();
         // Only remember a side when the tag was clearly off-center, so a tag that vanishes while
         // centered keeps the earlier direction instead of a noisy sign.
@@ -46,6 +59,30 @@ public class VisionSubsystem extends SubsystemBase {
 
     SmartDashboard.putBoolean("Vision/HasTarget", getYawDegrees().isPresent());
     SmartDashboard.putNumber("Vision/YawDegrees", m_yawDegrees);
+    SmartDashboard.putNumber("Vision/PredictedYawDegrees", getPredictedYawDegrees().orElse(0.0));
+    SmartDashboard.putNumber("Vision/YawRate", m_yawRateDegPerSec);
+  }
+
+  /**
+   * Best guess of the tag's yaw right now. The camera image is a little old by the time it
+   * arrives, and the turret keeps turning meanwhile, so this extends the latest yaw by how fast it
+   * was changing times how old the frame is. Empty if the tag hasn't been seen recently.
+   */
+  public OptionalDouble getPredictedYawDegrees() {
+    OptionalDouble yaw = getYawDegrees();
+    if (yaw.isEmpty()) {
+      return yaw;
+    }
+    // Clamp the age in case the camera's clock isn't synced with the robot's.
+    double age =
+        MathUtil.clamp(
+            Timer.getFPGATimestamp() - m_captureSeconds, 0.0, VisionConstants.kMaxPredictSeconds);
+    return OptionalDouble.of(yaw.getAsDouble() + m_yawRateDegPerSec * age);
+  }
+
+  /** Robot time the latest frame with the tag arrived. */
+  public double getLastSeenSeconds() {
+    return m_lastSeenSeconds;
   }
 
   private PhotonTrackedTarget selectTarget(PhotonPipelineResult result) {
