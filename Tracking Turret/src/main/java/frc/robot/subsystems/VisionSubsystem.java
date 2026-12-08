@@ -30,9 +30,6 @@ public class VisionSubsystem extends SubsystemBase {
   /** -1 = tag was last off to the left, +1 = to the right. Defaults to left. */
   private double m_searchDirection = -1.0;
 
-  /** Number of camera frames with the tag received so far; goes up by one per new frame. */
-  private long m_frameCount = 0;
-
   @Override
   public void periodic() {
     for (PhotonPipelineResult result : m_camera.getAllUnreadResults()) {
@@ -51,7 +48,6 @@ public class VisionSubsystem extends SubsystemBase {
         }
         m_yawDegrees = yaw;
         m_captureSeconds = capture;
-        m_frameCount++;
         m_lastSeenSeconds = Timer.getFPGATimestamp();
         // Remember which side of the frame the tag was last on (+ = right, - = left), so if it
         // leaves the frame the turret follows it that way. Only an almost exactly centered tag is
@@ -67,6 +63,11 @@ public class VisionSubsystem extends SubsystemBase {
     SmartDashboard.putNumber("Vision/PredictedYawDegrees", getPredictedYawDegrees().orElse(0.0));
     SmartDashboard.putNumber("Vision/YawRate", m_yawRateDegPerSec);
     SmartDashboard.putNumber("Vision/SearchDirection", m_searchDirection);
+    // How old the latest frame is (seconds), i.e. the camera lag. Normally about 0.03-0.15; set
+    // TrackingConstants.kSettleSeconds a bit above it. If it's negative or very large, the
+    // camera's clock isn't synced with the robot's.
+    SmartDashboard.putNumber(
+        "Vision/FrameAgeSeconds", Timer.getFPGATimestamp() - m_captureSeconds);
   }
 
   /**
@@ -89,16 +90,6 @@ public class VisionSubsystem extends SubsystemBase {
   /** Robot time the latest frame with the tag arrived. */
   public double getLastSeenSeconds() {
     return m_lastSeenSeconds;
-  }
-
-  /** How fast the tag is sliding across the image (degrees/second), from the latest frames. */
-  public double getYawRateDegPerSec() {
-    return m_yawRateDegPerSec;
-  }
-
-  /** Count of camera frames with the tag so far; changes exactly when a new frame arrives. */
-  public long getFrameCount() {
-    return m_frameCount;
   }
 
   private PhotonTrackedTarget selectTarget(PhotonPipelineResult result) {

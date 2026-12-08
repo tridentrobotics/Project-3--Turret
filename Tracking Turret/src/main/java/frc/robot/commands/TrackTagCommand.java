@@ -18,25 +18,57 @@ import java.util.OptionalDouble;
 /**
  * Rotates the turret to drive the AprilTag's yaw (as seen by the turret-mounted camera) to zero.
  * Because the camera rides on the turret, the yaw reading is directly the pointing error.
+ *
+ * <p>Tracking turns in intervals: move a short step toward the tag, stop, wait for a camera frame
+ * taken after stopping, then decide the next step from that frame. The camera image always lags
+ * behind the turret, so acting on it while moving made the turret overshoot the tag; with
+ * intervals, every decision is made from a picture of where the turret really is.
  */
 public class TrackTagCommand extends Command {
+  /** Where the turret is in the move / stop / look cycle while following a tag. */
+  private enum Phase {
+    /** Stopped, waiting for a camera frame taken after the stop. */
+    SETTLING,
+    /** Stopped on the tag (within tolerance) until it drifts past the re-engage band. */
+    HOLDING,
+    /** Driving one step toward the tag. */
+    STEPPING
+  }
+
   private final TurretSubsystem m_turret;
   private final VisionSubsystem m_vision;
   private final PIDController m_pid =
       new PIDController(TrackingConstants.kP, TrackingConstants.kI, TrackingConstants.kD);
 
-  /** True while centered and holding still, until the error exceeds the re-engage band. */
-  private boolean m_holding = false;
+  /** True while following a visible tag (as opposed to searching, wrapping, or at a limit). */
+  private boolean m_tracking = false;
 
-  /** Time the turret last stopped on the tag, for the settle wait. */
-  private double m_holdStartSeconds = 0.0;
+  private Phase m_phase = Phase.SETTLING;
 
-  /** Yaw error from the last loop the turret was driving toward the tag, or NaN if none. */
-  private double m_lastError = Double.NaN;
+  /** Robot time the turret last stopped, for the settle wait. */
+  private double m_settleStartSeconds = 0.0;
+
+  /** Robot time the current step started and ends. */
+  private double m_stepStartSeconds = 0.0;
+
+  private double m_stepEndSeconds = 0.0;
+
+  /** Average output wanted for the current step (may be below kMinMoveOutput: see driveStep). */
+  private double m_stepOutput = 0.0;
+
+  /** True if the motor actually got output during the current step (not blocked at a limit). */
+  private boolean m_stepDrove = false;
+
+  /** Tag yaw (from a settled frame) when the current step started, or NaN if unknown. */
+  private double m_yawBeforeStep = Double.NaN;
+
+  /** Steps in a row that barely changed the tag's yaw even though the motor was driven. */
+  private int m_stuckSteps = 0;
 
   /**
-   * True while wrapping around: after hitting a limit switch, the turret spins quickly the other
-   * way (up to ~360 degrees) to find the tag from the other side, since it can't go past the limit.
+   * True while wrapping around: the tag moved past a limit switch, where the turret can't follow,
+   * so the turret spins fast the other way all the way to the other switch, then searches slowly
+   * back to meet the tag coming around from that side. Only used when kWrapEnabled is true.
    */
   private boolean m_wrapping = false;
 
@@ -44,22 +76,10 @@ public class TrackTagCommand extends Command {
   private double m_wrapDirection = 0.0;
 
   /**
-   * True once the tag has dropped out of view during the current wrap. The tag is still in view
-   * right after leaving the switch, so it only counts as found again after being lost first.
-   */
-  private boolean m_tagLostDuringWrap = false;
-
-  /**
-   * True after a wrap reached the far switch without finding the tag (the whole range was swept).
-   * Until a tag is seen again, switches just reverse the slow search instead of wrapping again.
+   * True after a wrap reached the far switch without the tag in view. Until a tag is seen again,
+   * switches just reverse the slow search instead of starting another fast wrap.
    */
   private boolean m_sweptWithoutTag = false;
-
-  /** Camera frame count last checked by checkCameraStall, so each frame is judged once. */
-  private long m_lastStallFrame = -1;
-
-  /** New camera frames in a row, while driving toward the tag, that showed it not sliding. */
-  private int m_stillFrames = 0;
 
   public TrackTagCommand(TurretSubsystem turret, VisionSubsystem vision) {
     m_turret = turret;
@@ -70,59 +90,61 @@ public class TrackTagCommand extends Command {
 
   @Override
   public void initialize() {
-    m_pid.reset();
-    m_holding = false;
-    m_lastError = Double.NaN;
     m_wrapping = false;
     m_sweptWithoutTag = false;
-    m_stillFrames = 0;
+    stopTracking();
   }
 
   @Override
   public void execute() {
     OptionalDouble yaw = m_vision.getYawDegrees();
+    // Stall checks: with the tag in view, each tracking step shows whether the turret is turning
+    // (see finishStep). Without it (searching or wrapping), the motor current check is used.
+    m_turret.setCurrentStallCheckEnabled(yaw.isEmpty() || m_wrapping);
     // Which way the turret can't go because it's at an end of travel (limit switch or stall). A
-    // stall (not turning even though it's being driven) is treated exactly like a switch press, in
-    // every mode. The turret subsystem detects it from the motor current; while tracking, the
-    // camera also detects it (see checkCameraStall).
+    // stall (not turning even though it's being driven) is treated like a switch press.
     double blocked = m_turret.getBlockedDirection();
     if (yaw.isPresent()) {
       m_sweptWithoutTag = false;
     }
 
     if (m_wrapping) {
-      if (yaw.isEmpty()) {
-        m_tagLostDuringWrap = true;
-      }
+      // Spin fast all the way to the other end without stopping for the tag (the image is too
+      // blurry at this speed anyway). Only the far limit switch (or a stall there) ends it.
       boolean reachedFarSwitch = blocked == m_wrapDirection;
-      if (reachedFarSwitch) {
-        // Swept the whole range without finding the tag: fall back to a slow search.
-        m_wrapping = false;
-        m_sweptWithoutTag = yaw.isEmpty();
-        m_vision.setSearchDirection(-m_wrapDirection);
-      } else if (yaw.isPresent() && m_tagLostDuringWrap) {
-        // Found the tag on the other side: resume normal tracking below.
-        m_wrapping = false;
-      } else {
+      if (!reachedFarSwitch) {
+        stopTracking();
         showState("Wrapping", 0.0);
         m_turret.set(m_wrapDirection * TrackingConstants.kWrapOutput);
         return;
       }
+      // At the other end: search slowly back the way it came, to meet the tag coming around. If
+      // the tag is already in view, tracking takes over below.
+      m_wrapping = false;
+      m_sweptWithoutTag = yaw.isEmpty();
+      m_vision.setSearchDirection(-m_wrapDirection);
     } else if (blocked != 0.0 && wantedDirection(yaw) == blocked) {
       // At an end of travel and still trying to go further that way.
       double away = -blocked;
-      if (m_sweptWithoutTag) {
-        // No tag anywhere: just turn the slow search around.
-        m_vision.setSearchDirection(away);
+      if (!TrackingConstants.kWrapEnabled || m_sweptWithoutTag) {
+        if (yaw.isEmpty()) {
+          // Tag lost past this end: turn the slow search around. (Also used after a wrap searched
+          // back without seeing the tag, instead of wrapping again.)
+          m_vision.setSearchDirection(away);
+        } else {
+          // Tag still in view but past the end of travel: wait at the limit, pointing as close to
+          // it as the turret can. Tracking resumes as soon as the tag comes back toward center.
+          stopTracking();
+          showState("At limit", yaw.getAsDouble());
+          m_turret.stop();
+          return;
+        }
       } else {
-        // The tag went past the end of travel. Spin the other way to meet it from the far side,
-        // so the turret never rotates more than its limit-to-limit range.
+        // The tag went past the end of travel, where the turret can't follow. Spin fast the other
+        // way to the other end, then search back to meet it from that side.
         m_wrapping = true;
         m_wrapDirection = away;
-        m_tagLostDuringWrap = yaw.isEmpty();
-        m_pid.reset();
-        m_holding = false;
-        m_lastError = Double.NaN;
+        stopTracking();
         showState("Wrapping", 0.0);
         m_turret.set(m_wrapDirection * TrackingConstants.kWrapOutput);
         return;
@@ -131,97 +153,170 @@ public class TrackTagCommand extends Command {
 
     if (yaw.isEmpty()) {
       // No tag in view: sweep toward the side it was last seen leaving (left if never seen).
-      m_pid.reset();
-      m_holding = false;
-      m_lastError = Double.NaN;
+      stopTracking();
       showState("Searching", 0.0);
       m_turret.set(m_vision.getSearchDirection() * TrackingConstants.kSearchOutput);
       return;
     }
 
-    if (m_holding) {
-      // Stopped on the tag. Only trust the camera once a frame has arrived that was taken after
-      // the turret stopped; earlier frames still show where the turret was while moving.
-      boolean settled =
-          m_vision.getLastSeenSeconds() - m_holdStartSeconds >= TrackingConstants.kSettleSeconds;
-      if (!settled || Math.abs(yaw.getAsDouble()) < TrackingConstants.kReengageDegrees) {
-        showState(settled ? "Centered" : "Settling", yaw.getAsDouble());
-        m_turret.stop();
+    track(yaw.getAsDouble());
+  }
+
+  /** Follows a visible tag with the move / stop / look cycle. */
+  private void track(double yawDegrees) {
+    double now = Timer.getFPGATimestamp();
+    if (!m_tracking) {
+      // Just found the tag (e.g. while searching). The turret was moving, so this picture is
+      // already out of date: stop and take a fresh look before the first step.
+      m_tracking = true;
+      startSettling(now);
+    }
+
+    if (m_phase == Phase.STEPPING) {
+      if (now < m_stepEndSeconds) {
+        driveStep(now);
+        showState("Stepping", yawDegrees);
+        SmartDashboard.putNumber("Tracking/Output", m_stepOutput);
         return;
       }
-      // The tag has really moved off center: start following it again.
-      m_holding = false;
-      m_lastError = Double.NaN;
+      // Step done: stop and wait for a picture of where the turret ended up.
+      startSettling(now);
     }
 
-    // While moving, use where the tag is predicted to be right now rather than the camera's
-    // slightly old view, so the turret stops on center instead of overshooting past it.
-    double error = m_vision.getPredictedYawDegrees().orElse(yaw.getAsDouble());
-    // If the tag switched sides since last loop, the turret just passed center: stop there too.
-    boolean crossedCenter =
-        !Double.isNaN(m_lastError) && Math.signum(error) != Math.signum(m_lastError);
-    if (Math.abs(error) < TrackingConstants.kToleranceDegrees || crossedCenter) {
-      m_holding = true;
-      m_holdStartSeconds = Timer.getFPGATimestamp();
-      m_lastError = Double.NaN;
-      m_pid.reset();
-      showState("Settling", error);
+    if (m_phase == Phase.SETTLING) {
+      // Frames arriving soon after stopping were taken while the turret was still moving.
+      boolean settled =
+          m_vision.getLastSeenSeconds() - m_settleStartSeconds >= TrackingConstants.kSettleSeconds;
+      if (!settled) {
+        m_turret.stop();
+        showState("Settling", yawDegrees);
+        return;
+      }
+      finishStep(yawDegrees);
+      if (Math.abs(yawDegrees) >= TrackingConstants.kToleranceDegrees) {
+        startStep(yawDegrees, now);
+        return;
+      }
+      m_phase = Phase.HOLDING;
+    }
+
+    // HOLDING: stay still until the tag drifts past the re-engage band. The turret is stopped,
+    // so every new frame shows exactly where the tag is.
+    if (Math.abs(yawDegrees) < TrackingConstants.kReengageDegrees) {
       m_turret.stop();
+      showState("Centered", yawDegrees);
       return;
     }
-    m_lastError = error;
-
-    // Measurement is the tag's yaw, setpoint is 0. Negate so a tag to the right (positive yaw)
-    // gives a positive output, which turns the turret right.
-    double pidOutput = -m_pid.calculate(error, 0.0);
-    // Start from the slowest output that still turns the turret, then let the PID add speed on
-    // top as the tag gets farther from center. Near center it creeps; far away it speeds up.
-    double output = Math.copySign(TurretConstants.kMinMoveOutput, error) + pidOutput;
-    output = MathUtil.clamp(output, -TrackingConstants.kMaxOutput, TrackingConstants.kMaxOutput);
-    showState("Tracking", error);
-    SmartDashboard.putNumber("Tracking/Output", output);
-    checkCameraStall(Math.signum(output));
-    m_turret.set(output);
+    startStep(yawDegrees, now);
   }
 
   /**
-   * Camera stall check while driving toward a visible tag. The camera rides on the turret, so when
-   * the turret turns, the tag slides across the image. If several new frames in a row show it not
-   * sliding even though the turret is being driven, the turret isn't turning (e.g. jammed against
-   * the end of travel without enough force to press the switch). That's marked as a stall, which
-   * does the same turn-around as a limit switch. Judged per camera frame, not by a timer.
+   * Starts one step toward the tag, using a settled (up-to-date) yaw. The PID sets the speed and
+   * the step lasts longer the farther off the tag is, so far-off tags are caught up quickly and
+   * small corrections stay small.
    */
-  private void checkCameraStall(double direction) {
-    long frame = m_vision.getFrameCount();
-    if (frame == m_lastStallFrame) {
-      return; // No new frame yet: nothing new to judge.
+  private void startStep(double yawDegrees, double now) {
+    // Measurement is the tag's yaw, setpoint is 0. Negate so a tag to the right (positive yaw)
+    // gives a positive output, which turns the turret right.
+    double pidOutput = -m_pid.calculate(yawDegrees, 0.0);
+    // Start from the slowest tracking speed, then let the PID add speed on top as the tag gets
+    // farther from center.
+    double output = Math.copySign(TrackingConstants.kTrackMinOutput, yawDegrees) + pidOutput;
+    output = MathUtil.clamp(output, -TrackingConstants.kMaxOutput, TrackingConstants.kMaxOutput);
+    double stepSeconds =
+        MathUtil.clamp(
+            Math.abs(yawDegrees) * TrackingConstants.kStepSecondsPerDegree,
+            TrackingConstants.kMinStepSeconds,
+            TrackingConstants.kMaxStepSeconds);
+
+    m_phase = Phase.STEPPING;
+    m_stepOutput = output;
+    m_stepStartSeconds = now;
+    m_stepEndSeconds = now + stepSeconds;
+    m_yawBeforeStep = yawDegrees;
+    m_stepDrove = false;
+    driveStep(now);
+    showState("Stepping", yawDegrees);
+    SmartDashboard.putNumber("Tracking/Output", output);
+    SmartDashboard.putNumber("Tracking/StepSeconds", stepSeconds);
+  }
+
+  /**
+   * Drives the motor for the current step. At or above kMinMoveOutput (the lowest output that
+   * turns the turret steadily) it's a steady output. Below that, a steady output wouldn't move the
+   * turret, so it drives in bursts: kBurstOnSeconds at kMinMoveOutput, then a pause sized so the
+   * average equals the wanted speed. Every step starts with a burst.
+   */
+  private void driveStep(double now) {
+    double speed = Math.abs(m_stepOutput);
+    double minMove = TurretConstants.kMinMoveOutput;
+    if (speed >= minMove) {
+      m_turret.set(m_stepOutput);
+    } else {
+      double duty = speed / minMove; // Fraction of the time the motor is on.
+      double onSeconds = TrackingConstants.kBurstOnSeconds;
+      double periodSeconds = onSeconds / duty;
+      boolean burstOn = (now - m_stepStartSeconds) % periodSeconds < onSeconds;
+      m_turret.set(burstOn ? Math.copySign(minMove, m_stepOutput) : 0.0);
     }
-    m_lastStallFrame = frame;
-    if (Math.abs(m_vision.getYawRateDegPerSec()) >= TrackingConstants.kStallYawRateDegPerSec) {
-      m_stillFrames = 0; // The tag is sliding, so the turret is turning.
+    m_stepDrove |= m_turret.isDriving();
+  }
+
+  /** Stops the turret and starts waiting for a fresh camera frame. */
+  private void startSettling(double now) {
+    m_phase = Phase.SETTLING;
+    m_settleStartSeconds = now;
+    m_turret.stop();
+  }
+
+  /**
+   * Stall check, judged once per step from settled pictures taken before and after it. If the
+   * motor was driven during the step but the tag barely moved in the image, the turret didn't turn
+   * (e.g. jammed against the end of travel without enough force to press the switch). After
+   * several such steps in a row it's marked as a stall, which does the same as a limit switch. A
+   * turret holding still on a tag that isn't moving is never judged: only driven steps count.
+   */
+  private void finishStep(double yawDegrees) {
+    boolean drove = m_stepDrove;
+    double yawBefore = m_yawBeforeStep;
+    m_stepDrove = false;
+    m_yawBeforeStep = Double.NaN;
+    if (!drove || Double.isNaN(yawBefore)) {
+      return; // No step was driven since the last look, so there's nothing to judge.
+    }
+    if (Math.abs(yawDegrees - yawBefore) >= TrackingConstants.kStallStepDegrees) {
+      m_stuckSteps = 0; // The tag moved in the image, so the turret turned.
       return;
     }
-    m_stillFrames++;
-    if (m_stillFrames >= TrackingConstants.kStallFrames) {
-      m_stillFrames = 0;
+    m_stuckSteps++;
+    if (m_stuckSteps >= TrackingConstants.kStallSteps) {
+      m_stuckSteps = 0;
       m_turret.markStalled(
-          direction,
+          Math.signum(m_stepOutput),
           String.format(
-              "camera: tag didn't move in the image for %d frames while driving toward it",
-              TrackingConstants.kStallFrames));
+              "camera: %d steps toward the tag in a row each moved it less than %.1f deg",
+              TrackingConstants.kStallSteps, TrackingConstants.kStallStepDegrees));
     }
+  }
+
+  /** Leaves tracking (searching, wrapping, at a limit); the next sighting starts fresh. */
+  private void stopTracking() {
+    m_tracking = false;
+    m_phase = Phase.SETTLING;
+    m_yawBeforeStep = Double.NaN;
+    m_stepDrove = false;
+    m_stuckSteps = 0;
+    m_pid.reset();
   }
 
   /** Shows what the turret is doing on the dashboard, to help with tuning. */
   private void showState(String state, double error) {
     SmartDashboard.putString("Tracking/State", state);
     SmartDashboard.putNumber("Tracking/Yaw Error", error);
-    if (!state.equals("Tracking")) {
+    if (!state.equals("Stepping")) {
       SmartDashboard.putNumber("Tracking/Output", 0.0);
-      // Not driving toward a tag: the camera stall check starts fresh next time.
-      m_stillFrames = 0;
     }
-    SmartDashboard.putNumber("Tracking/StillFrames", m_stillFrames);
+    SmartDashboard.putNumber("Tracking/StuckSteps", m_stuckSteps);
   }
 
   /**

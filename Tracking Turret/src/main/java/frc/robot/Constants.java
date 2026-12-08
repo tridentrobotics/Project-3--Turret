@@ -116,10 +116,27 @@ public final class Constants {
 
   public static class TrackingConstants {
     /**
-     * Extra output per degree of yaw error, added on top of TurretConstants.kMinMoveOutput. Raise
-     * it to close in on the tag faster; lower it if the turret overshoots. Tune this first.
+     * Slowest average tracking speed, used for small corrections near center. Can be below
+     * TurretConstants.kMinMoveOutput (the lowest output that turns the turret steadily): speeds
+     * below that are made with short bursts at kMinMoveOutput separated by pauses, so the average
+     * is lower. Lower it for gentler small corrections.
      */
-    public static final double kP = 0.0005;
+    public static final double kTrackMinOutput = 0.04;
+
+    /**
+     * Length (seconds) of each burst at TurretConstants.kMinMoveOutput when tracking slower than
+     * that. The pause between bursts is set so the average matches the wanted speed. Must be long
+     * enough for the motor to start turning; raise it if the turret doesn't move during bursts.
+     */
+    public static final double kBurstOnSeconds = 0.04;
+
+    /**
+     * PID proportional gain: extra speed per degree of yaw error, added on top of kTrackMinOutput,
+     * for each tracking step. Average speed: about 0.05 at 5 degrees off (bursts), 0.06 at 10
+     * (bursts), steady 0.08 at 20, and the kMaxOutput cap from about 40. Raise it to catch up
+     * faster; lower it if steps overshoot. Tune this first.
+     */
+    public static final double kP = 0.002;
 
     /**
      * Integral gain: builds up output while the turret stays off-center. Leave 0 unless the turret
@@ -130,28 +147,47 @@ public final class Constants {
     /** Derivative gain: brakes as the turret closes in, reducing overshoot. Leave 0 until kP is tuned. */
     public static final double kD = 0.0;
 
-    /** Yaw error (degrees) inside which the turret holds still. */
+    /**
+     * After a step, the turret stops (holds) if the tag is within this many degrees of center. A bit
+     * inside kReengageDegrees so it doesn't start again right after stopping.
+     */
     public static final double kToleranceDegrees = 3.0;
 
     /**
-     * Once centered, the turret stays still until yaw error exceeds this (degrees). Must be larger
-     * than {@link #kToleranceDegrees}; the gap prevents hunting around the center.
+     * Once stopped on the tag, the turret stays still until the tag drifts more than this many
+     * degrees off center, so the tag stays within about 5 degrees of center. Must be larger than
+     * {@link #kToleranceDegrees}; the gap prevents back-and-forth corrections.
      */
     public static final double kReengageDegrees = 5.0;
 
     /**
-     * Top tracking speed, so the turret doesn't whip around. Must be above
-     * TurretConstants.kMinMoveOutput or the PID has no room to change the speed.
+     * Top speed of a tracking step, reached when the tag is far off center and the turret needs to
+     * catch up. Must be well above TurretConstants.kMinMoveOutput or the PID has no room to change
+     * the speed.
      */
-    public static final double kMaxOutput = 0.09;
+    public static final double kMaxOutput = 0.12;
 
     /**
-     * After stopping on the tag, the turret ignores camera frames that arrive sooner than this
-     * (seconds), since they were taken while it was still moving. Should be a bit more than the
-     * camera lag. Raise it if the turret still swings back and forth; lower it if it's slow to
-     * follow a moving tag.
+     * Interval turning: after each step the turret stops and ignores camera frames that arrive
+     * sooner than this (seconds), since they were taken while it was still moving. Then it decides
+     * the next step from a picture of where it really is. Set a bit above Vision/FrameAgeSeconds.
+     * Raise it if it still overshoots; lower it to follow a moving tag faster.
      */
     public static final double kSettleSeconds = 0.25;
+
+    /**
+     * Interval turning: how long (seconds) each step drives per degree the tag is off center, so
+     * small corrections are short nudges and far-off tags get longer steps. Aim to cover a bit less
+     * than the full distance in one step, so the turret approaches the tag instead of passing it:
+     * lower this if a step overshoots the tag, raise it if it takes many steps to get there.
+     */
+    public static final double kStepSecondsPerDegree = 0.02;
+
+    /** Shortest step (seconds), so even a small correction gets the turret moving. */
+    public static final double kMinStepSeconds = 0.06;
+
+    /** Longest step (seconds), so the turret checks the camera often when the tag is far off. */
+    public static final double kMaxStepSeconds = 0.3;
 
     /**
      * Output (0..1) used while searching for a tag. Slightly above TurretConstants.kMinMoveOutput so
@@ -162,24 +198,28 @@ public final class Constants {
     public static final double kSearchOutput = 0.09;
 
     /**
-     * Output (0..1) used to spin the turret around to the other side when the tag goes past a
-     * limit switch. Lower it if the camera misses the tag while spinning.
+     * Set true to turn on the fast spin ("wrap"): when the tag goes past a limit switch, the turret
+     * spins fast at kWrapOutput to the other switch, then searches back. While false, at a limit
+     * switch the turret waits there if the tag is still in view, or turns the slow search around if
+     * the tag is lost.
      */
-    public static final double kWrapOutput = 0.10;
+    public static final boolean kWrapEnabled = false;
 
     /**
-     * Camera stall check while tracking: when the turret turns, the tag slides across the image.
-     * If it slides slower than this (degrees/second, see Vision/YawRate) while the turret is being
-     * driven, the turret isn't turning. Lower it if the turret turns around while still moving;
-     * raise it if a real stall while tracking isn't caught.
+     * Output (0..1) for the fast spin to the other limit switch when the tag goes past a switch.
+     * The turret doesn't look for the tag during this spin, so it can be fast. Lower it if the
+     * turret slams the far switch too hard or overshoots it.
      */
-    public static final double kStallYawRateDegPerSec = 1.0;
+    public static final double kWrapOutput = 0.25;
 
     /**
-     * How many new camera frames in a row must show the tag not sliding before the turret counts
-     * as stalled while tracking. Counted in frames, not seconds, so it only judges real
-     * measurements. Raise it if the turret turns around right after starting to move.
+     * Camera stall check while tracking, judged per step: if a step changes the tag's yaw by less
+     * than this many degrees even though the motor was driven, the turret didn't turn. Lower it if
+     * the turret stops following while it's actually moving; raise it if a real stall isn't caught.
      */
-    public static final int kStallFrames = 10;
+    public static final double kStallStepDegrees = 0.5;
+
+    /** How many steps in a row must barely move the tag before the turret counts as stalled. */
+    public static final int kStallSteps = 3;
   }
 }

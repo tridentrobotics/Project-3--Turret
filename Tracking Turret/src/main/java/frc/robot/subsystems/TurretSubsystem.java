@@ -45,8 +45,17 @@ public class TurretSubsystem extends SubsystemBase {
    */
   private double m_switchBlockedDirection = 0.0;
 
-  /** Direction blocked by a stall at the end of travel; cleared once the turret drives the other way. */
+  /**
+   * Direction blocked by a detected stall. Cleared once the turret drives the other way or stops,
+   * so a stall only makes the turret turn around or pause, and never locks out a direction.
+   */
   private double m_stallBlockedDirection = 0.0;
+
+  /** Output actually sent to the motor by the last set()/stop(), after limit blocking. */
+  private double m_appliedOutput = 0.0;
+
+  /** Whether the motor-current stall check runs (see setCurrentStallCheckEnabled). */
+  private boolean m_currentStallCheckEnabled = true;
 
   /** Running averages of motor current and applied voltage for the stall check. */
   private final LinearFilter m_currentFilter =
@@ -139,13 +148,41 @@ public class TurretSubsystem extends SubsystemBase {
       }
       m_lastDirection = direction;
     }
+    m_appliedOutput = output;
     m_motor.set(ControlMode.PercentOutput, output);
+  }
+
+  /**
+   * True if the last command actually sent the motor a nonzero output. False when stopped, or when
+   * a limit switch or stall blocked the requested direction.
+   */
+  public boolean isDriving() {
+    return m_appliedOutput != 0.0;
   }
 
   public void stop() {
     m_requestedOutput = 0.0;
+    m_appliedOutput = 0.0;
+    // A stall only means "stop pushing this way right now". Once stopped, forget it so the next
+    // move can try again. Otherwise a single false stall (e.g. a slow start from rest) blocks that
+    // direction until the turret happens to move the other way, and it can't follow the tag.
+    // Limit switch blocks are separate and stay until the switch is released.
+    m_stallBlockedDirection = 0.0;
     resetStallCheck();
     m_motor.stopMotor();
+  }
+
+  /**
+   * Turns the motor-current stall check on or off. TrackTagCommand runs it only while there's no
+   * tag in view (searching). While following a tag the camera check is used instead: at slow
+   * tracking speeds the motor turns so slowly against friction that its current looks almost like
+   * a stall even while it's moving, which caused false stalls.
+   */
+  public void setCurrentStallCheckEnabled(boolean enabled) {
+    if (!enabled) {
+      resetStallCheck();
+    }
+    m_currentStallCheckEnabled = enabled;
   }
 
   /** Latches the blocked direction when a switch closes, and clears it once both are released. */
@@ -166,9 +203,9 @@ public class TurretSubsystem extends SubsystemBase {
   }
 
   /**
-   * Marks the turret as stuck in the given direction, exactly as if a limit switch had been
-   * pressed: that direction is blocked until the turret drives the other way. Used when the turret
-   * jams short of the switch (not enough force to press it).
+   * Marks the turret as stuck in the given direction, like a limit switch press: that direction
+   * is blocked until the turret drives the other way or stops. Used when the turret jams short of
+   * the switch (not enough force to press it).
    */
   public void markStalled(double direction, String reason) {
     if (!TurretConstants.kStallDetectionEnabled
@@ -178,7 +215,9 @@ public class TurretSubsystem extends SubsystemBase {
     }
     m_stallBlockedDirection = Math.signum(direction);
     resetStallCheck();
+    m_appliedOutput = 0.0;
     m_motor.stopMotor();
+    SmartDashboard.putString("Turret/LastStall", reason);
     DriverStation.reportWarning(
         "Turret stalled (" + reason + "); treating it as the end of travel.", false);
   }
@@ -199,7 +238,7 @@ public class TurretSubsystem extends SubsystemBase {
    */
   private void updateStall() {
     double volts = Math.abs(m_motor.getMotorOutputVoltage());
-    if (volts < 0.1) {
+    if (!m_currentStallCheckEnabled || volts < 0.1) {
       // Not being driven, so there's nothing to check.
       resetStallCheck();
       return;
