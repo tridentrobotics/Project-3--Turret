@@ -53,17 +53,25 @@ public final class Constants {
     public static final boolean kLimitSwitchesNormallyClosed = false;
 
     /**
-     * Motor current (amps) that means the turret is stalled against the end of travel without
-     * having pressed the switch. Watch Turret/StatorCurrent: set this between the normal turning
-     * value and the stalled value. Raise it if the turret reverses for no reason mid-sweep.
+     * Winding resistance of the Bag motor (ohms): 12 V / 53 A stall current. A motor that isn't
+     * turning draws applied volts / this, so it sets what "stalled current" is at any output.
      */
-    public static final double kStallCurrentAmps = 3.5;
+    public static final double kMotorResistanceOhms = 12.0 / 53.0;
 
     /**
-     * How long (seconds) the current must stay above kStallCurrentAmps to count as a stall. Long
-     * enough that the current spike when the motor starts moving can't trigger it.
+     * Stall check, the same at every speed: measured current / the current a motor that isn't
+     * turning would draw at the applied voltage. About 0 = spinning freely, 1 = not turning at all.
+     * At or above this, the turret counts as stalled. Watch Turret/StallRatio: set this between its
+     * value while turning normally and its value while stuck against the end.
      */
-    public static final double kStallTimeSeconds = 1.0;
+    public static final double kStallCurrentRatio = 0.85;
+
+    /**
+     * Number of readings (one per 20 ms loop) averaged for the stall check, after the motor starts
+     * or changes direction. Smooths out the noisy current reading and the brief surge when the
+     * motor starts moving.
+     */
+    public static final int kStallSamples = 15;
 
     /**
      * Set false to turn off stall detection and rely only on the limit switches. A false stall
@@ -146,16 +154,32 @@ public final class Constants {
     public static final double kSettleSeconds = 0.25;
 
     /**
-     * Output (0..1) used while searching for a tag. Kept at TurretConstants.kMinMoveOutput so the
-     * camera can spot the tag as it sweeps past; if it stalls short of a limit switch, the stall
-     * detection (TurretConstants.kStallCurrentAmps) turns it around.
+     * Output (0..1) used while searching for a tag. Slightly above TurretConstants.kMinMoveOutput so
+     * it has enough force to press the limit switches at the ends; still slow enough for the camera
+     * to spot the tag as it sweeps past. If it stalls short of a switch anyway, the stall detection
+     * (TurretConstants.kStallCurrentRatio) turns it around.
      */
-    public static final double kSearchOutput = 0.08;
+    public static final double kSearchOutput = 0.09;
 
     /**
      * Output (0..1) used to spin the turret around to the other side when the tag goes past a
      * limit switch. Lower it if the camera misses the tag while spinning.
      */
     public static final double kWrapOutput = 0.10;
+
+    /**
+     * Camera stall check while tracking: when the turret turns, the tag slides across the image.
+     * If it slides slower than this (degrees/second, see Vision/YawRate) while the turret is being
+     * driven, the turret isn't turning. Lower it if the turret turns around while still moving;
+     * raise it if a real stall while tracking isn't caught.
+     */
+    public static final double kStallYawRateDegPerSec = 1.0;
+
+    /**
+     * How many new camera frames in a row must show the tag not sliding before the turret counts
+     * as stalled while tracking. Counted in frames, not seconds, so it only judges real
+     * measurements. Raise it if the turret turns around right after starting to move.
+     */
+    public static final int kStallFrames = 10;
   }
 }

@@ -13,8 +13,8 @@ import com.ctre.phoenix6.BaseStatusSignal;
 import com.ctre.phoenix6.hardware.TalonFX;
 import com.ctre.phoenix6.signals.ForwardLimitValue;
 import com.ctre.phoenix6.signals.ReverseLimitValue;
+import edu.wpi.first.math.filter.LinearFilter;
 import edu.wpi.first.wpilibj.DriverStation;
-import edu.wpi.first.wpilibj.Timer;
 import edu.wpi.first.wpilibj.smartdashboard.SmartDashboard;
 import edu.wpi.first.wpilibj2.command.SubsystemBase;
 import frc.robot.Constants.TurretConstants;
@@ -48,11 +48,18 @@ public class TurretSubsystem extends SubsystemBase {
   /** Direction blocked by a stall at the end of travel; cleared once the turret drives the other way. */
   private double m_stallBlockedDirection = 0.0;
 
-  /** Time the current first went above the stall threshold, or NaN when it isn't above it. */
-  private double m_stallStartSeconds = Double.NaN;
+  /** Running averages of motor current and applied voltage for the stall check. */
+  private final LinearFilter m_currentFilter =
+      LinearFilter.movingAverage(TurretConstants.kStallSamples);
 
-  /** Whether a current spike counts as a stall at the end of travel (see setStallDetectionEnabled). */
-  private boolean m_stallDetectionEnabled = true;
+  private final LinearFilter m_voltageFilter =
+      LinearFilter.movingAverage(TurretConstants.kStallSamples);
+
+  /** Readings taken since the motor last started or changed direction. */
+  private int m_stallSamples = 0;
+
+  /** Latest stall ratio (0 = spinning freely, 1 = not turning), for the dashboard. */
+  private double m_stallRatio = 0.0;
 
   public TurretSubsystem() {
     m_motor.configFactoryDefault();
@@ -128,7 +135,7 @@ public class TurretSubsystem extends SubsystemBase {
       if (direction != m_lastDirection) {
         // Changed direction: the turret has backed away from any stall, so forget it.
         m_stallBlockedDirection = 0.0;
-        m_stallStartSeconds = Double.NaN;
+        resetStallCheck();
       }
       m_lastDirection = direction;
     }
@@ -137,7 +144,7 @@ public class TurretSubsystem extends SubsystemBase {
 
   public void stop() {
     m_requestedOutput = 0.0;
-    m_stallStartSeconds = Double.NaN;
+    resetStallCheck();
     m_motor.stopMotor();
   }
 
@@ -159,43 +166,61 @@ public class TurretSubsystem extends SubsystemBase {
   }
 
   /**
-   * Turns stall detection on or off. It's meant for searching and wrapping, where the turret
-   * sweeps toward an end of travel. While following a visible tag it's turned off, because a false
-   * stall there (e.g. a current spike when starting from rest) would spin the turret away from the
-   * tag. Turning it off also forgets any stall already detected.
+   * Marks the turret as stuck in the given direction, exactly as if a limit switch had been
+   * pressed: that direction is blocked until the turret drives the other way. Used when the turret
+   * jams short of the switch (not enough force to press it).
    */
-  public void setStallDetectionEnabled(boolean enabled) {
-    if (!enabled) {
-      m_stallBlockedDirection = 0.0;
-      m_stallStartSeconds = Double.NaN;
+  public void markStalled(double direction, String reason) {
+    if (!TurretConstants.kStallDetectionEnabled
+        || direction == 0.0
+        || m_stallBlockedDirection == Math.signum(direction)) {
+      return;
     }
-    m_stallDetectionEnabled = enabled;
+    m_stallBlockedDirection = Math.signum(direction);
+    resetStallCheck();
+    m_motor.stopMotor();
+    DriverStation.reportWarning(
+        "Turret stalled (" + reason + "); treating it as the end of travel.", false);
   }
 
-  /** Treats a sustained high current while driving as being stalled at the end of travel. */
+  /** Starts the stall check's averages over, e.g. when the motor stops or changes direction. */
+  private void resetStallCheck() {
+    m_currentFilter.reset();
+    m_voltageFilter.reset();
+    m_stallSamples = 0;
+    m_stallRatio = 0.0;
+  }
+
+  /**
+   * Detects that the motor isn't turning even though it's being driven, without a sensor or a
+   * timer. A turning motor generates back-voltage that holds its current down; a motor that isn't
+   * turning draws the full applied volts / winding resistance. So measured current divided by
+   * that "not turning" current shows how stuck it is, at any output and in every mode.
+   */
   private void updateStall() {
-    if (!m_stallDetectionEnabled || !TurretConstants.kStallDetectionEnabled) {
+    double volts = Math.abs(m_motor.getMotorOutputVoltage());
+    if (volts < 0.1) {
+      // Not being driven, so there's nothing to check.
+      resetStallCheck();
       return;
     }
-    double current = m_motor.getStatorCurrent();
-    boolean driving = Math.abs(m_motor.getMotorOutputPercent()) > 0.0;
-    if (!driving || current < TurretConstants.kStallCurrentAmps) {
-      m_stallStartSeconds = Double.NaN;
+    double avgVolts = m_voltageFilter.calculate(volts);
+    double avgAmps = m_currentFilter.calculate(m_motor.getStatorCurrent());
+    m_stallSamples++;
+    // Wait until the average holds only readings from after the brief surge when the motor
+    // starts, so that surge isn't mistaken for a stall.
+    if (m_stallSamples < 2 * TurretConstants.kStallSamples) {
+      m_stallRatio = 0.0;
       return;
     }
-    double now = Timer.getFPGATimestamp();
-    if (Double.isNaN(m_stallStartSeconds)) {
-      m_stallStartSeconds = now;
-    } else if (now - m_stallStartSeconds >= TurretConstants.kStallTimeSeconds
-        && m_stallBlockedDirection == 0.0
-        && m_lastDirection != 0.0) {
-      m_stallBlockedDirection = m_lastDirection;
-      m_motor.stopMotor();
-      DriverStation.reportWarning(
-          "Turret stalled (current "
-              + String.format("%.1f", current)
-              + " A) before reaching a limit switch; treating it as the end of travel.",
-          false);
+    double notTurningAmps = avgVolts / TurretConstants.kMotorResistanceOhms;
+    m_stallRatio = avgAmps / notTurningAmps;
+    if (m_stallRatio >= TurretConstants.kStallCurrentRatio) {
+      markStalled(
+          m_lastDirection,
+          String.format(
+              "motor not turning: drawing %.1f A of a %.1f A stall at %.2f V, ratio %.2f",
+              avgAmps, notTurningAmps, avgVolts, m_stallRatio));
     }
   }
 
@@ -228,5 +253,9 @@ public class TurretSubsystem extends SubsystemBase {
     SmartDashboard.putBoolean("Turret/LimitFalconConnected", m_limitFalcon.isConnected());
     SmartDashboard.putNumber("Turret/StatorCurrent", m_motor.getStatorCurrent());
     SmartDashboard.putNumber("Turret/BlockedDirection", getBlockedDirection());
+    SmartDashboard.putBoolean("Turret/Stalled", m_stallBlockedDirection != 0.0);
+    // 0 = spinning freely, 1 = not turning at all; at TurretConstants.kStallCurrentRatio or above
+    // it counts as stalled.
+    SmartDashboard.putNumber("Turret/StallRatio", m_stallRatio);
   }
 }

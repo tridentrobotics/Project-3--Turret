@@ -55,6 +55,12 @@ public class TrackTagCommand extends Command {
    */
   private boolean m_sweptWithoutTag = false;
 
+  /** Camera frame count last checked by checkCameraStall, so each frame is judged once. */
+  private long m_lastStallFrame = -1;
+
+  /** New camera frames in a row, while driving toward the tag, that showed it not sliding. */
+  private int m_stillFrames = 0;
+
   public TrackTagCommand(TurretSubsystem turret, VisionSubsystem vision) {
     m_turret = turret;
     m_vision = vision;
@@ -69,15 +75,16 @@ public class TrackTagCommand extends Command {
     m_lastError = Double.NaN;
     m_wrapping = false;
     m_sweptWithoutTag = false;
+    m_stillFrames = 0;
   }
 
   @Override
   public void execute() {
     OptionalDouble yaw = m_vision.getYawDegrees();
-    // Stall detection only while sweeping toward an end (searching or wrapping), never while
-    // following a visible tag, where a false stall would spin the turret away from it.
-    m_turret.setStallDetectionEnabled(m_wrapping || yaw.isEmpty());
-    // Which way the turret can't go because it's at an end of travel (limit switch or stall).
+    // Which way the turret can't go because it's at an end of travel (limit switch or stall). A
+    // stall (not turning even though it's being driven) is treated exactly like a switch press, in
+    // every mode. The turret subsystem detects it from the motor current; while tracking, the
+    // camera also detects it (see checkCameraStall).
     double blocked = m_turret.getBlockedDirection();
     if (yaw.isPresent()) {
       m_sweptWithoutTag = false;
@@ -173,7 +180,36 @@ public class TrackTagCommand extends Command {
     output = MathUtil.clamp(output, -TrackingConstants.kMaxOutput, TrackingConstants.kMaxOutput);
     showState("Tracking", error);
     SmartDashboard.putNumber("Tracking/Output", output);
+    checkCameraStall(Math.signum(output));
     m_turret.set(output);
+  }
+
+  /**
+   * Camera stall check while driving toward a visible tag. The camera rides on the turret, so when
+   * the turret turns, the tag slides across the image. If several new frames in a row show it not
+   * sliding even though the turret is being driven, the turret isn't turning (e.g. jammed against
+   * the end of travel without enough force to press the switch). That's marked as a stall, which
+   * does the same turn-around as a limit switch. Judged per camera frame, not by a timer.
+   */
+  private void checkCameraStall(double direction) {
+    long frame = m_vision.getFrameCount();
+    if (frame == m_lastStallFrame) {
+      return; // No new frame yet: nothing new to judge.
+    }
+    m_lastStallFrame = frame;
+    if (Math.abs(m_vision.getYawRateDegPerSec()) >= TrackingConstants.kStallYawRateDegPerSec) {
+      m_stillFrames = 0; // The tag is sliding, so the turret is turning.
+      return;
+    }
+    m_stillFrames++;
+    if (m_stillFrames >= TrackingConstants.kStallFrames) {
+      m_stillFrames = 0;
+      m_turret.markStalled(
+          direction,
+          String.format(
+              "camera: tag didn't move in the image for %d frames while driving toward it",
+              TrackingConstants.kStallFrames));
+    }
   }
 
   /** Shows what the turret is doing on the dashboard, to help with tuning. */
@@ -182,7 +218,10 @@ public class TrackTagCommand extends Command {
     SmartDashboard.putNumber("Tracking/Yaw Error", error);
     if (!state.equals("Tracking")) {
       SmartDashboard.putNumber("Tracking/Output", 0.0);
+      // Not driving toward a tag: the camera stall check starts fresh next time.
+      m_stillFrames = 0;
     }
+    SmartDashboard.putNumber("Tracking/StillFrames", m_stillFrames);
   }
 
   /**
